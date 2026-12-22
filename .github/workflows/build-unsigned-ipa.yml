@@ -5,7 +5,11 @@ on:
 
 jobs:
   build:
-    runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+      os: [macos-14, macos-15]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 180
     steps:
       - name: Checkout stable tag 1.16 with submodules
@@ -95,7 +99,7 @@ jobs:
       - name: Upload IPA artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Minis-bot-1.16-unsigned-ipa
+          name: Minis-bot-1.16-unsigned-ipa-${{ matrix.os }}
           path: |
             Minis-bot-1.16-unsigned.ipa
             Minis-bot-1.16-unsigned.ipa.sha256
