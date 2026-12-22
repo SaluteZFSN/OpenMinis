@@ -80,10 +80,19 @@ jobs:
           cp deps/build/rclone/rclone.aar src/android/app/libs/
 
       - name: Build release APK
+        env:
+        GRADLE_OPTS: "-Xmx6g -Dfile.encoding=UTF-8"
         run: |
           set -o pipefail
           cd src/android
-          ./gradlew :app:assembleGithubRelease 2>&1 | tee ../../gradle.log
+          cat >> gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx6g -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8
+          kotlin.daemon.jvmargs=-Xmx6g
+          org.gradle.workers.max=2
+          org.gradle.parallel=false
+          EOF
+          cat gradle.properties
+          ./gradlew :app:assembleGithubRelease --max-workers=2 2>&1 | tee ../../gradle.log
 
       - name: Package APK
         run: |
