@@ -1,0 +1,103 @@
+name: build-unsigned-ipa
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 180
+    steps:
+      - name: Checkout stable tag 1.16 with submodules
+        uses: actions/checkout@v4
+        with:
+          ref: "1.16"
+          submodules: recursive
+
+      - name: Show toolchain
+        run: |
+          sw_vers
+          ls /Applications | grep -i xcode || true
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version || true
+
+      - name: Install build tools
+        run: |
+          brew install ninja llvm libarchive pkg-config
+          pip3 install --break-system-packages meson || pip3 install meson
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.25"
+
+      - name: Prepare config templates
+        run: |
+          cp src/ios/Configs/ProviderCustomization.xcconfig.example \
+             src/ios/Configs/ProviderCustomization.xcconfig || true
+
+      - name: Customize name and icon (Minis bot + owner avatar)
+        run: |
+          set -e
+          curl -L "https://github.com/SaluteZFSN.png?size=1024" -o /tmp/avatar.png
+          file /tmp/avatar.png
+          sips -s format png -z 1024 1024 /tmp/avatar.png --out /tmp/avatar-1024.png
+          for f in src/ios/Assets.xcassets/AppIcon.appiconset/*.png; do
+            cp /tmp/avatar-1024.png "$f"
+          done
+          sed -i '' 's/Share to Minis/Share to Minis bot/g; s/Minis Files/Minis bot Files/g; s/Agent Activity/Minis bot Activity/g' src/ios/Minis.xcodeproj/project.pbxproj
+          grep -n "CFBundleDisplayName" src/ios/Minis.xcodeproj/project.pbxproj || true
+
+      - name: Download Metal toolchain
+        run: xcodebuild -downloadComponent MetalToolchain || true
+
+      - name: Build native dependencies
+        run: |
+          set -e
+          ./deps/build_lame.sh
+          ./deps/build_ffmpeg.sh
+          ./deps/build_ish.sh
+          ./deps/prepare_alpine_rootfs.sh
+          ./deps/build_rclone_ios.sh
+
+      - name: Build unsigned app
+        run: |
+          set -o pipefail
+          xcodebuild -project src/ios/Minis.xcodeproj -scheme Minis \
+            -configuration Release -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
+            build 2>&1 | tee xcodebuild.log
+
+      - name: Package unsigned IPA
+        run: |
+          set -e
+          APP=$(find build/Build/Products -maxdepth 2 -name '*.app' -type d | head -1)
+          echo "APP=$APP"
+          test -n "$APP"
+          ls -la "$APP"
+          /usr/libexec/PlistBuddy -c 'Set :CFBundleDisplayName Minis bot' "$APP/Info.plist" || /usr/libexec/PlistBuddy -c 'Add :CFBundleDisplayName string Minis bot' "$APP/Info.plist"
+          /usr/libexec/PlistBuddy -c 'Set :CFBundleName Minis bot' "$APP/Info.plist" || true
+          for appex in "$APP"/PlugIns/*.appex; do
+            [ -d "$appex" ] || continue
+            /usr/libexec/PlistBuddy -c 'Print :CFBundleDisplayName' "$appex/Info.plist" || true
+          done
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Info.plist" || true
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Info.plist" || true
+          /usr/libexec/PlistBuddy -c 'Print :MinimumOSVersion' "$APP/Info.plist" || true
+          rm -rf Payload Minis-bot-1.16-unsigned.ipa
+          mkdir Payload
+          cp -R "$APP" Payload/
+          zip -qry Minis-bot-1.16-unsigned.ipa Payload
+          ls -lh Minis-bot-1.16-unsigned.ipa
+          shasum -a 256 Minis-bot-1.16-unsigned.ipa | tee Minis-bot-1.16-unsigned.ipa.sha256
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Minis-bot-1.16-unsigned-ipa
+          path: |
+            Minis-bot-1.16-unsigned.ipa
+            Minis-bot-1.16-unsigned.ipa.sha256
+            xcodebuild.log
+          if-no-files-found: error
