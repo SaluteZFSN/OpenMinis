@@ -1,0 +1,119 @@
+name: build-android-minis-root
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Checkout stable tag 1.16 with submodules
+        uses: actions/checkout@v4
+        with:
+          ref: "1.16"
+          submodules: recursive
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.25"
+
+      - name: Install NDK and platform
+        run: |
+          set -e
+          echo "ANDROID_HOME=$ANDROID_HOME"
+          SDKMANAGER="$(command -v sdkmanager || echo $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager)"
+          echo "SDKMANAGER=$SDKMANAGER"
+          yes | "$SDKMANAGER" --licenses >/dev/null || true
+          "$SDKMANAGER" "platforms;android-36" "build-tools;36.0.0" "ndk;28.2.13676358"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
+
+      - name: Customize name and icon (Minis Root + owner avatar, coexists with Minis bot)
+        run: |
+          set -e
+          curl -L "https://raw.githubusercontent.com/SaluteZFSN/OpenMinis/main/.github/minis-root-icon.png" -o /tmp/avatar.png
+          python3 -m pip install --quiet pillow
+          python3 - <<'PY'
+          from PIL import Image
+          import glob, os
+          avatar = Image.open('/tmp/avatar.png').convert('RGB')
+          w, h = avatar.size
+          side = min(w, h)
+          avatar = avatar.crop(((w-side)//2, (h-side)//2, (w+side)//2, (h+side)//2))
+          for f in glob.glob('src/android/app/src/main/res/mipmap-*/ic_launcher*.png'):
+              with Image.open(f) as old:
+                  size = old.size
+              avatar.resize(size, Image.LANCZOS).save(f)
+              print('icon', f, size)
+          PY
+          grep -rl '<string name="app_name">Minis</string>' src/android/app/src/main/res/ | while read f; do
+            sed -i 's|<string name="app_name">Minis</string>|<string name="app_name">Minis Root</string>|' "$f"
+            echo "renamed $f"
+          done
+          grep -R 'name="app_name"' src/android/app/src/main/res/values/strings.xml
+          # Coexist with Minis bot (com.openminis.app): separate applicationId
+          sed -i 's/applicationId = "com.openminis.app"/applicationId = "com.openminis.root"/' src/android/app/build.gradle.kts
+          grep -n 'applicationId =' src/android/app/build.gradle.kts | head -3
+          # Separate the webapp shortcut action so the two apps do not collide
+          sed -i 's/com.openminis.app.action.OPEN_WEBAPP/com.openminis.root.action.OPEN_WEBAPP/g' src/android/app/src/main/AndroidManifest.xml src/android/app/src/main/java/com/openminis/app/webapp/WebAppActivity.kt
+          # Self-built package: do not self-update into the official build
+          sed -i 's/buildConfigField("boolean", "SELF_UPDATE", "true")/buildConfigField("boolean", "SELF_UPDATE", "false")/g; s/buildConfigField("boolean", "AUTO_UPDATE_CHECK", "true")/buildConfigField("boolean", "AUTO_UPDATE_CHECK", "false")/g' src/android/app/build.gradle.kts
+
+      - name: Prepare config templates
+        run: |
+          cp src/android/app/provider-customization.properties.example \
+             src/android/app/provider-customization.properties || true
+
+      - name: Build native dependencies
+        run: |
+          set -e
+          go install golang.org/x/mobile/cmd/gomobile@latest
+          export PATH="$PATH:$(go env GOPATH)/bin"
+          gomobile init
+          ./deps/build_proot.sh
+          ./scripts/prepare_android_sandbox.sh
+          ./deps/build_rclone_android.sh
+          mkdir -p src/android/app/libs
+          cp deps/build/rclone/rclone.aar src/android/app/libs/
+
+      - name: Build release APK
+        env:
+          GRADLE_OPTS: "-Xmx6g -Dfile.encoding=UTF-8"
+        run: |
+          set -o pipefail
+          cd src/android
+          cat >> gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx6g -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8
+          kotlin.daemon.jvmargs=-Xmx6g
+          org.gradle.workers.max=2
+          org.gradle.parallel=false
+          EOF
+          cat gradle.properties
+          ./gradlew :app:assembleGithubRelease --max-workers=2 2>&1 | tee ../../gradle.log
+
+      - name: Package APK
+        run: |
+          set -e
+          APK=$(find src/android/app/build/outputs/apk -name '*.apk' | head -1)
+          echo "APK=$APK"
+          test -n "$APK"
+          cp "$APK" Minis-Root-1.16.apk
+          ls -lh Minis-Root-1.16.apk
+          sha256sum Minis-Root-1.16.apk | tee Minis-Root-1.16.apk.sha256
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Minis-Root-1.16-apk
+          path: |
+            Minis-Root-1.16.apk
+            Minis-Root-1.16.apk.sha256
+            gradle.log
+          if-no-files-found: error
